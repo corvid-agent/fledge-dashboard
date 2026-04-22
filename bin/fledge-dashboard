@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PLUGIN_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT="$0"
+if [ -L "$SCRIPT" ]; then
+  SCRIPT="$(readlink "$SCRIPT")"
+  if [[ "$SCRIPT" != /* ]]; then
+    SCRIPT="$(dirname "$0")/$SCRIPT"
+  fi
+fi
+PLUGIN_DIR="$(cd "$(dirname "$SCRIPT")/.." && pwd)"
 WEB_DIR="$PLUGIN_DIR/web"
 PORT="${FLEDGE_DASHBOARD_PORT:-8111}"
 
