@@ -1,0 +1,10 @@
+[plugin]
+name = "fledge-dashboard"
+version = "0.1.0"
+description = "Interactive project dashboard for fledge"
+author = "corvid-agent"
+
+[[commands]]
+name = "dashboard"
+description = "Open the project dashboard in your browser"
+binary = "bin/fledge-dashboard"

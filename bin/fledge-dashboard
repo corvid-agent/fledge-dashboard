@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PLUGIN_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+WEB_DIR="$PLUGIN_DIR/web"
+PORT="${FLEDGE_DASHBOARD_PORT:-8111}"
+
+if ! command -v python3 &>/dev/null; then
+  echo "Error: python3 is required to serve the dashboard"
+  exit 1
+fi
+
+PROJECT_DIR="$(pwd)"
+export FLEDGE_PROJECT_DIR="$PROJECT_DIR"
+
+echo "Starting fledge dashboard on http://localhost:$PORT"
+echo "Project: $PROJECT_DIR"
+echo "Press Ctrl+C to stop"
+echo ""
+
+cd "$WEB_DIR"
+
+if [[ "$(uname)" == "Darwin" ]]; then
+  (sleep 1 && open "http://localhost:$PORT") &
+elif command -v xdg-open &>/dev/null; then
+  (sleep 1 && xdg-open "http://localhost:$PORT") &
+fi
+
+python3 -c "
+import http.server
+import json
+import os
+import subprocess
+import urllib.parse
+
+project = os.environ.get('FLEDGE_PROJECT_DIR', os.getcwd())
+port = int(os.environ.get('FLEDGE_DASHBOARD_PORT', $PORT))
+
+class DashboardHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == '/api/project':
+            self.send_json(self.get_project_info())
+        elif parsed.path == '/api/tasks':
+            self.send_json(self.get_tasks())
+        elif parsed.path == '/api/git':
+            self.send_json(self.get_git_info())
+        elif parsed.path == '/api/health':
+            self.send_json(self.get_health())
+        else:
+            super().do_GET()
+
+    def send_json(self, data):
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Content-Length', len(body))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def get_project_info(self):
+        info = {'name': os.path.basename(project), 'path': project}
+        toml_path = os.path.join(project, 'fledge.toml')
+        if os.path.exists(toml_path):
+            info['has_fledge_toml'] = True
+            with open(toml_path) as f:
+                info['fledge_toml'] = f.read()
+        cargo_path = os.path.join(project, 'Cargo.toml')
+        if os.path.exists(cargo_path):
+            info['lang'] = 'rust'
+            with open(cargo_path) as f:
+                for line in f:
+                    if line.startswith('version'):
+                        info['version'] = line.split('\"')[1]
+                        break
+        pkg_path = os.path.join(project, 'package.json')
+        if os.path.exists(pkg_path):
+            info['lang'] = 'node'
+            with open(pkg_path) as f:
+                pkg = json.load(f)
+                info['version'] = pkg.get('version', 'unknown')
+        return info
+
+    def get_tasks(self):
+        try:
+            r = subprocess.run(['fledge', 'run', '--list', '--json'], capture_output=True, text=True, cwd=project, timeout=5)
+            if r.returncode == 0:
+                return json.loads(r.stdout)
+        except Exception:
+            pass
+        toml_path = os.path.join(project, 'fledge.toml')
+        tasks = []
+        if os.path.exists(toml_path):
+            with open(toml_path) as f:
+                in_tasks = False
+                for line in f:
+                    line = line.strip()
+                    if line == '[tasks]':
+                        in_tasks = True
+                    elif line.startswith('[') and in_tasks:
+                        break
+                    elif in_tasks and '=' in line:
+                        name = line.split('=')[0].strip()
+                        cmd = line.split('=', 1)[1].strip().strip('\"')
+                        tasks.append({'name': name, 'command': cmd})
+        return {'tasks': tasks}
+
+    def get_git_info(self):
+        info = {}
+        try:
+            r = subprocess.run(['git', 'log', '--oneline', '-10'], capture_output=True, text=True, cwd=project, timeout=5)
+            if r.returncode == 0:
+                info['recent_commits'] = r.stdout.strip().split('\n')
+            r = subprocess.run(['git', 'branch', '--show-current'], capture_output=True, text=True, cwd=project, timeout=5)
+            if r.returncode == 0:
+                info['branch'] = r.stdout.strip()
+            r = subprocess.run(['git', 'status', '--porcelain'], capture_output=True, text=True, cwd=project, timeout=5)
+            if r.returncode == 0:
+                changes = r.stdout.strip().split('\n')
+                info['uncommitted'] = len([c for c in changes if c])
+            r = subprocess.run(['git', 'tag', '--sort=-creatordate'], capture_output=True, text=True, cwd=project, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                info['latest_tag'] = r.stdout.strip().split('\n')[0]
+        except Exception:
+            pass
+        return info
+
+    def get_health(self):
+        health = {'checks': []}
+        toml_path = os.path.join(project, 'fledge.toml')
+        health['checks'].append({'name': 'fledge.toml', 'ok': os.path.exists(toml_path)})
+        git_dir = os.path.join(project, '.git')
+        health['checks'].append({'name': 'git repo', 'ok': os.path.exists(git_dir)})
+        try:
+            r = subprocess.run(['fledge', '--version'], capture_output=True, text=True, timeout=5)
+            health['fledge_version'] = r.stdout.strip() if r.returncode == 0 else 'not found'
+            health['checks'].append({'name': 'fledge CLI', 'ok': r.returncode == 0})
+        except Exception:
+            health['checks'].append({'name': 'fledge CLI', 'ok': False})
+        return health
+
+    def log_message(self, format, *args):
+        pass
+
+server = http.server.HTTPServer(('localhost', port), DashboardHandler)
+print(f'Dashboard ready at http://localhost:{port}')
+server.serve_forever()
+"
